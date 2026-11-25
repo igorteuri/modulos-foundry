@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Teuri's VDO Call - my camera</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
+  iframe { border: 0; width: 100%; height: 100%; display: block; }
+  p { margin: 0; padding: 16px; }
+</style>
+</head>
+<body>
+<!--
+  Camera window of Teuri's VDO Call (Foundry VTT module), for players who open Foundry over plain HTTP.
+  Browsers block camera/microphone on an HTTP page and in every iframe inside it. This page is served over HTTPS
+  (a secure context), embeds the player's VDO.Ninja push page and relays the VDO.Ninja iframe API both ways:
+    Foundry (window.opener) -> this page -> VDO.Ninja iframe   (mic/camera on/off, push-to-talk, ...)
+    VDO.Ninja iframe -> this page -> Foundry                    (events: camera started, microphone, ...)
+  Query: ?src=<VDO.Ninja URL>&o=<Foundry origin>. Host this file on any HTTPS site and set its URL in the module
+  (Configure > Advanced > Camera window page).
+-->
+<script>
+(function () {
+  "use strict";
+  var q = new URLSearchParams(location.search);
+  var src = q.get("src") || "";
+  var origin = q.get("o") || "";
+  var say = function (text) {
+    document.body.textContent = "";
+    var p = document.createElement("p");
+    p.textContent = text;
+    document.body.appendChild(p);
+  };
+
+  // Only VDO.Ninja pages: this page grants camera/microphone to what it embeds, so it must not embed anything else.
+  var vdoUrl = function (s) {
+    try {
+      var u = new URL(s);
+      if (u.protocol !== "https:" || !(u.hostname === "vdo.ninja" || /\.vdo\.ninja$/.test(u.hostname))) return null;
+      // tell VDO.Ninja where its parent (this page) is, so its events are addressed to us
+      u.searchParams.set("iframetarget", location.origin);
+      return u;
+    } catch (e) { return null; }
+  };
+  var frameUrl = vdoUrl(src);
+  var srcOk = !!frameUrl;
+  var originOk = /^https?:\/\/[^\/\s]+$/.test(origin);
+  if (!srcOk || !originOk) return say("Teuri's VDO Call: invalid camera link. Open this window from Foundry (\"Open my camera\").");
+  if (!window.opener) return say("Teuri's VDO Call: this window must be opened from Foundry (\"Open my camera\").");
+
+  var frame = document.createElement("iframe");
+  frame.setAttribute("allow", "camera *; microphone *; autoplay *; display-capture *; speaker-selection *");
+  frame.src = frameUrl.href;
+  document.body.appendChild(frame);
+  document.title = "Teuri's VDO Call - " + (frameUrl.searchParams.get("label") || "my camera");
+
+  window.addEventListener("message", function (e) {
+    if (!e.data || typeof e.data !== "object") return;
+    if (e.source === window.opener && e.origin === origin) {
+      // Foundry changed my camera link (device, voice...): load it here, with the same checks as the first one
+      if ("tvcLoad" in e.data) {
+        var next = vdoUrl(String(e.data.tvcLoad));
+        if (next) {
+          frameUrl = next;
+          frame.src = next.href;
+        }
+        return;
+      }
+      // command from Foundry -> VDO.Ninja
+      if (frame.contentWindow) frame.contentWindow.postMessage(e.data, frameUrl.origin);
+    } else if (e.source === frame.contentWindow && e.origin === frameUrl.origin) {
+      // event from VDO.Ninja -> Foundry (only to the Foundry origin that opened us)
+      try { window.opener && window.opener.postMessage(e.data, origin); } catch (err) { /* Foundry closed */ }
+    }
+  });
+})();
+</script>
+</body>
+</html>
