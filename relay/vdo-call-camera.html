@@ -7,7 +7,12 @@
 <title>Teuri's VDO Call - my camera</title>
 <style>
   html, body { margin: 0; height: 100%; background: #111; color: #ddd; font: 13px system-ui, sans-serif; }
-  iframe { border: 0; width: 100%; height: 100%; display: block; }
+  body { display: flex; flex-direction: column; }
+  iframe { border: 0; width: 100%; flex: 1; min-height: 0; display: block; }
+  #bar { padding: 8px 10px; background: #1d2733; line-height: 1.35; }
+  #bar.live { background: #14532d; }
+  #bar.bad { background: #7f1d1d; }
+  #bar button { margin-left: 8px; font: inherit; cursor: pointer; }
   p { margin: 0; padding: 16px; }
 </style>
 </head>
@@ -18,6 +23,7 @@
   (a secure context), embeds the player's VDO.Ninja push page and relays the VDO.Ninja iframe API both ways:
     Foundry (window.opener) -> this page -> VDO.Ninja iframe   (mic/camera on/off, push-to-talk, ...)
     VDO.Ninja iframe -> this page -> Foundry                    (events: camera started, microphone, ...)
+  It also says hello to Foundry every 2 s, so a reloaded Foundry page finds this window again.
   Query: ?src=<VDO.Ninja URL>&o=<Foundry origin>. Host this file on any HTTPS site and set its URL in the module
   (Configure > Advanced > Camera window page).
 -->
@@ -54,16 +60,114 @@
   frame.setAttribute("allow", "camera *; microphone *; autoplay *; display-capture *; speaker-selection *");
   frame.src = frameUrl.href;
   document.body.appendChild(frame);
+
+  // ---- status bar ----
+  var pt = /^pt/i.test(navigator.language || "");
+  var T = pt ? {
+    wait: "Iniciando a câmera... Se o navegador perguntar, clique em Permitir.",
+    live: "No ar! Deixe esta janela aberta (pode ficar atrás do Foundry).",
+    denied: "O navegador bloqueou a câmera ou o microfone. Clique no ícone ao lado do endereço desta janela, permita os dois e tente de novo.",
+    busy: "A câmera ou o microfone está em uso por outro programa ou aba. Feche-o e tente de novo.",
+    none: "Nenhuma câmera ou microfone encontrado. Conecte o aparelho e tente de novo.",
+    unknown: "A câmera não iniciou. Tente de novo.",
+    retry: "Tentar de novo"
+  } : {
+    wait: "Starting the camera... If the browser asks, click Allow.",
+    live: "On air! Keep this window open (it can stay behind Foundry).",
+    denied: "The browser blocked the camera or microphone. Click the icon next to this window's address, allow both and try again.",
+    busy: "The camera or microphone is in use by another program or tab. Close it and try again.",
+    none: "No camera or microphone found. Connect it and try again.",
+    unknown: "The camera did not start. Try again.",
+    retry: "Try again"
+  };
+  var bar = document.createElement("div");
+  bar.id = "bar";
+  var statusEl = document.createElement("span");
+  statusEl.id = "status";
+  var retry = document.createElement("button");
+  retry.type = "button";
+  retry.textContent = T.retry;
+  bar.appendChild(statusEl);
+  bar.appendChild(retry);
+  document.body.insertBefore(bar, frame);
+  var show = function (key) {
+    statusEl.textContent = T[key];
+    bar.className = key === "live" ? "live" : key === "wait" ? "" : "bad";
+    retry.hidden = key === "live" || key === "wait";
+  };
+
+  var given = src;      // link as Foundry sent it (without iframetarget): Foundry compares it with its current one
+  var state, waited, checking, load = 0;
+  var reset = function () {
+    state = { cam: false, mic: false, live: false };
+    waited = 0;
+    checking = false;
+    load++;
+    show("wait");
+  };
+  reset();
+  retry.addEventListener("click", function () {
+    reset();
+    frame.src = frameUrl.href;
+  });
+
+  // The camera is late: ask the browser why. Not while its permission question is still open.
+  var diagnose = function () {
+    var media = navigator.mediaDevices;
+    if (checking || !media || !media.getUserMedia) return;
+    checking = true;
+    var mine = load;
+    var want = { video: frameUrl.searchParams.get("videodevice") !== "0", audio: frameUrl.searchParams.get("audiodevice") !== "0" };
+    if (!want.video && !want.audio) return;
+    var names = (want.video ? ["camera"] : []).concat(want.audio ? ["microphone"] : []);
+    var asking = navigator.permissions
+      ? Promise.all(names.map(function (n) {
+          return navigator.permissions.query({ name: n }).then(function (r) { return r.state === "prompt"; }, function () { return false; });
+        }))
+      : Promise.resolve([]);
+    asking.then(function (list) {
+      if (mine !== load || state.live) return;
+      if (list.indexOf(true) >= 0) { checking = false; waited = 0; return; }
+      return media.getUserMedia(want).then(function (s) {
+        s.getTracks().forEach(function (t) { t.stop(); });
+        if (mine === load && !state.live) show("unknown");
+      }, function (e) {
+        if (mine !== load || state.live) return;
+        var n = e && e.name;
+        show(n === "NotAllowedError" || n === "SecurityError" ? "denied" : n === "NotReadableError" || n === "AbortError" ? "busy" : n === "NotFoundError" || n === "OverconstrainedError" ? "none" : "unknown");
+      });
+    });
+  };
+
+  // ---- link with Foundry ----
+  var acked = false; // only a module that answers can make this window close by silence (0.11.0 never answers)
+  var missed = 0;
+  setInterval(function () {
+    var op = window.opener;
+    if (!op || op.closed) return window.close(); // Foundry's tab was closed: do not keep the camera on
+    if (acked && ++missed > 60) return window.close(); // Foundry left the game (2 min without an answer)
+    try { op.postMessage({ tvcHello: 1, src: given, cam: state.cam, mic: state.mic, live: state.live }, origin); } catch (e) { /* loading */ }
+    if (!state.live && ++waited >= 6) diagnose();
+  }, 2000);
+
   document.title = "Teuri's VDO Call - " + (frameUrl.searchParams.get("label") || "my camera");
 
   window.addEventListener("message", function (e) {
     if (!e.data || typeof e.data !== "object") return;
     if (e.source === window.opener && e.origin === origin) {
+      if ("tvcAck" in e.data) {
+        acked = true;
+        missed = 0;
+        return;
+      }
+      if ("tvcClose" in e.data) return window.close();
       // Foundry changed my camera link (device, voice...): load it here, with the same checks as the first one
       if ("tvcLoad" in e.data) {
         var next = vdoUrl(String(e.data.tvcLoad));
         if (next) {
           frameUrl = next;
+          given = String(e.data.tvcLoad);
+          reset();
           frame.src = next.href;
         }
         return;
@@ -71,6 +175,13 @@
       // command from Foundry -> VDO.Ninja
       if (frame.contentWindow) frame.contentWindow.postMessage(e.data, frameUrl.origin);
     } else if (e.source === frame.contentWindow && e.origin === frameUrl.origin) {
+      var a = e.data.action;
+      if (a === "started-camera" || a === "push-video-track") state.cam = true;
+      if (a === "local-microphone-event") state.mic = true;
+      if (a === "seeding-started") {
+        state.live = true;
+        show("live");
+      }
       // event from VDO.Ninja -> Foundry (only to the Foundry origin that opened us)
       try { window.opener && window.opener.postMessage(e.data, origin); } catch (err) { /* Foundry closed */ }
     }
